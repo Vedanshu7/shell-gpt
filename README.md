@@ -64,4 +64,4 @@ go build -o shell-gpt main.go
 
 ## License
 
-MIT
+[MIT](LICENSE)

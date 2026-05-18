@@ -1,10 +1,24 @@
+// shell-gpt — convert natural language tasks into OS-specific shell commands.
+//
+// Usage:
+//
+//	shell-gpt [flags] "your task description"
+//
+// Flags:
+//
+//	-dry-run  Print commands without executing them
+//	-model    OpenAI model to use (default: gpt-4o-mini)
+//
+// The OPENAI_API_KEY environment variable must be set before running.
 package main
 
 import (
 	"bytes"
 	"encoding/json"
+	"flag"
 	"fmt"
-	"io/ioutil"
+	"io"
+	"log"
 	"net/http"
 	"os"
 	"os/exec"
@@ -12,81 +26,125 @@ import (
 	"strings"
 )
 
+const openAIURL = "https://api.openai.com/v1/chat/completions"
+
+// Message is a single turn in an OpenAI chat conversation.
 type Message struct {
 	Role    string `json:"role"`
 	Content string `json:"content"`
 }
 
-type OpenAIRequest struct {
+// openAIRequest is the JSON body sent to the chat completions endpoint.
+type openAIRequest struct {
 	Model    string    `json:"model"`
 	Messages []Message `json:"messages"`
 	Store    bool      `json:"store"`
 }
 
-type OpenAIResponse struct {
+// openAIResponse is the subset of the completions response we care about.
+type openAIResponse struct {
 	Choices []struct {
 		Message struct {
 			Content string `json:"content"`
 		} `json:"message"`
 	} `json:"choices"`
+	Error *struct {
+		Message string `json:"message"`
+	} `json:"error,omitempty"`
 }
 
-func getOSSpecificCommands(task string) ([]string, error) {
-	prompt := fmt.Sprintf(`OS: %s
-Task: %s
-Return ONLY raw commands without any explanation, numbering, or formatting.
-Example format:
-pip install package1
-pip install package2`, runtime.GOOS, task)
+// client wraps an HTTP client and the API key for all OpenAI calls.
+type client struct {
+	apiKey     string
+	httpClient *http.Client
+}
 
-	request := OpenAIRequest{
-		Model:    "gpt-4o-mini",
+// newClient creates a client using the OPENAI_API_KEY environment variable.
+// It exits with a clear message if the variable is not set.
+func newClient() *client {
+	key := os.Getenv("OPENAI_API_KEY")
+	if key == "" {
+		log.Fatal("OPENAI_API_KEY is not set.\n" +
+			"  macOS/Linux: export OPENAI_API_KEY=sk-...\n" +
+			"  Windows:     set OPENAI_API_KEY=sk-...")
+	}
+	return &client{apiKey: key, httpClient: &http.Client{}}
+}
+
+// getCommands asks OpenAI to return raw shell commands for the given task
+// on the current operating system.
+func (c *client) getCommands(task, model string) ([]string, error) {
+	prompt := fmt.Sprintf(
+		"OS: %s\nTask: %s\n"+
+			"Return ONLY raw commands, one per line, with no explanation, "+
+			"numbering, markdown, or code fences.",
+		runtime.GOOS, task,
+	)
+
+	payload := openAIRequest{
+		Model:    model,
 		Store:    true,
 		Messages: []Message{{Role: "user", Content: prompt}},
 	}
 
-	jsonData, err := json.Marshal(request)
+	body, err := json.Marshal(payload)
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("marshal request: %w", err)
 	}
 
-	req, err := http.NewRequest("POST", "https://api.openai.com/v1/chat/completions", bytes.NewBuffer(jsonData))
+	req, err := http.NewRequest(http.MethodPost, openAIURL, bytes.NewBuffer(body))
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("create request: %w", err)
 	}
-
 	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("Authorization", "Bearer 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")
+	req.Header.Set("Authorization", "Bearer "+c.apiKey)
 
-	client := &http.Client{}
-	resp, err := client.Do(req)
+	resp, err := c.httpClient.Do(req)
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("call OpenAI: %w", err)
 	}
 	defer resp.Body.Close()
 
-	body, err := ioutil.ReadAll(resp.Body)
-	var aiResp OpenAIResponse
-	if err := json.Unmarshal(body, &aiResp); err != nil {
-		return nil, err
+	raw, err := io.ReadAll(resp.Body)
+	if err != nil {
+		return nil, fmt.Errorf("read response: %w", err)
 	}
 
-	// Clean and filter commands
-	var commands []string
-	for _, line := range strings.Split(aiResp.Choices[0].Message.Content, "\n") {
-		line = strings.TrimSpace(line)
-		if line != "" && !strings.HasPrefix(line, "#") && !strings.HasPrefix(line, "```") {
-			commands = append(commands, line)
-		}
+	var result openAIResponse
+	if err := json.Unmarshal(raw, &result); err != nil {
+		return nil, fmt.Errorf("parse response: %w", err)
+	}
+	if result.Error != nil {
+		return nil, fmt.Errorf("OpenAI API error: %s", result.Error.Message)
+	}
+	if len(result.Choices) == 0 {
+		return nil, fmt.Errorf("OpenAI returned no choices")
 	}
 
-	return commands, nil
+	return parseCommands(result.Choices[0].Message.Content), nil
 }
 
-func executeCommand(cmd string) error {
-	fmt.Printf("$ %s\n", cmd)
-	command := exec.Command("powershell", "-Command", cmd)
-	if runtime.GOOS != "windows" {
+// parseCommands splits a multi-line string into individual commands,
+// stripping blank lines and comment/code-fence markers.
+func parseCommands(raw string) []string {
+	var cmds []string
+	for _, line := range strings.Split(raw, "\n") {
+		line = strings.TrimSpace(line)
+		if line == "" || strings.HasPrefix(line, "#") || strings.HasPrefix(line, "```") {
+			continue
+		}
+		cmds = append(cmds, line)
+	}
+	return cmds
+}
+
+// run executes a single shell command, streaming output to stdout/stderr.
+// On Windows it uses PowerShell; on all other platforms it uses bash.
+func run(cmd string) error {
+	var command *exec.Cmd
+	if runtime.GOOS == "windows" {
+		command = exec.Command("powershell", "-Command", cmd)
+	} else {
 		command = exec.Command("bash", "-c", cmd)
 	}
 	command.Stdout = os.Stdout
@@ -95,31 +153,56 @@ func executeCommand(cmd string) error {
 }
 
 func main() {
-	task := "install package"
-	if len(os.Args) > 1 {
-		task = strings.Join(os.Args[1:], " ")
+	dryRun := flag.Bool("dry-run", false, "Print commands without executing them")
+	model := flag.String("model", "gpt-4o-mini", "OpenAI model to use")
+	flag.Usage = func() {
+		fmt.Fprintf(os.Stderr, "Usage: shell-gpt [flags] \"task description\"\n\nFlags:\n")
+		flag.PrintDefaults()
+	}
+	flag.Parse()
+
+	if flag.NArg() == 0 {
+		flag.Usage()
+		os.Exit(1)
+	}
+	task := strings.Join(flag.Args(), " ")
+
+	ai := newClient()
+
+	cmds, err := ai.getCommands(task, *model)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "Error: %v\n", err)
+		os.Exit(1)
 	}
 
-	commands, err := getOSSpecificCommands(task)
-	if err != nil {
-		fmt.Printf("Error: %v\n", err)
+	if len(cmds) == 0 {
+		fmt.Println("No commands generated for that task.")
 		return
 	}
 
 	fmt.Println("\nCommands:")
-	for _, cmd := range commands {
-		fmt.Printf("$ %s\n", cmd)
+	for _, cmd := range cmds {
+		fmt.Printf("  $ %s\n", cmd)
 	}
 
-	fmt.Print("\nExecute? (y/n): ")
-	var proceed string
-	fmt.Scanln(&proceed)
+	if *dryRun {
+		fmt.Println("\n[dry-run] Skipping execution.")
+		return
+	}
 
-	if strings.ToLower(proceed) == "y" {
-		for _, cmd := range commands {
-			if err := executeCommand(cmd); err != nil {
-				fmt.Printf("Error: %v\n", err)
-			}
+	fmt.Print("\nExecute all? (y/n): ")
+	var answer string
+	fmt.Scanln(&answer)
+
+	if strings.ToLower(strings.TrimSpace(answer)) != "y" {
+		fmt.Println("Aborted.")
+		return
+	}
+
+	for _, cmd := range cmds {
+		fmt.Printf("\n$ %s\n", cmd)
+		if err := run(cmd); err != nil {
+			fmt.Fprintf(os.Stderr, "Error running command: %v\n", err)
 		}
 	}
 }

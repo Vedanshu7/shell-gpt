@@ -3,5 +3,5 @@ shell-gpt
 shell-gpt.exe
 *.exe
 *.out
-cloud-infra-chat/node_modules/
-cloud-infra-chat/dist/
+web/node_modules/
+web/dist/

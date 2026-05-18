@@ -1,4 +1,4 @@
-// shell-gpt — convert natural language tasks into OS-specific shell commands.
+// shell-gpt: convert natural language tasks into OS-specific shell commands.
 //
 // Usage:
 //

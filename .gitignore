@@ -1,7 +1,8 @@
 .env
-shell-gpt
-shell-gpt.exe
+/sysai
+/sysai.exe
+/shell-gpt
+/shell-gpt.exe
 *.exe
 *.out
-web/node_modules/
-web/dist/
+*.o

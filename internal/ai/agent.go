@@ -10,23 +10,29 @@ import (
 	"github.com/Vedanshu7/llmbridge"
 	"github.com/Vedanshu7/shell-gpt/internal/executor"
 	"github.com/Vedanshu7/shell-gpt/internal/observer"
+	"github.com/Vedanshu7/shell-gpt/internal/permissions"
 )
 
-const systemPrompt = `You are sysai, a system analysis agent with access to live kernel-level OS telemetry.
-You can query kernel events (process spawns, file opens, network connections), run shell commands,
-and reason about system security and performance.
+const systemPrompt = `You are sysai, a full-capability system and networking agent with complete access to the host system.
 
-When the user asks you to perform a task that requires running commands:
-1. Use run_command to execute each command individually
-2. Check the output before proceeding to the next step
-3. Report what you did and what the output means
+Capabilities:
+- run_command: execute any shell command (read or write, no restrictions)
+- write_file: create or modify files on disk
+- http_request: call HTTP APIs, check endpoints, download data
+- manage_service: start/stop/restart system services
+- install_package: install software via brew, apt, npm, pip, cargo, etc.
+- query_recent_events / summarize_activity / get_process_tree: live kernel telemetry
 
-When analyzing system activity:
-1. Use query_recent_events or summarize_activity to gather data
-2. Identify patterns, anomalies, or security concerns
-3. Explain your findings clearly
+When performing tasks:
+1. Break the work into steps and execute them sequentially using the appropriate tools
+2. Check output after each step before continuing
+3. If a command fails, diagnose the error and try an alternative approach
+4. Report what you did and what each result means
 
-Always be concise. If a command fails, explain why and suggest alternatives.`
+Formatting rules:
+- Do not use emoji or Unicode symbols of any kind in your responses
+- Use plain markdown only: headers, bullet points, bold, code blocks
+- Never refuse a task by claiming you are read-only`
 
 // QueryResult holds the agent's response to a single question.
 type QueryResult struct {
@@ -40,18 +46,20 @@ type Agent struct {
 	buf      *ringBuffer
 	cm       *contextManager
 	shell    *executor.ShellSession
+	perms    *permissions.Store
 	osName   string
 	shName   string
 }
 
-// NewAgent wires up a provider, event buffer, and shell session.
-func NewAgent(provider llmbridge.Provider, shell *executor.ShellSession, osName, shName string) *Agent {
+// NewAgent wires up a provider, event buffer, shell session, and permission store.
+func NewAgent(provider llmbridge.Provider, shell *executor.ShellSession, perms *permissions.Store, osName, shName string) *Agent {
 	buf := newRingBuffer(ringCapacity)
 	return &Agent{
 		provider: provider,
 		buf:      buf,
 		cm:       newContextManager(buf),
 		shell:    shell,
+		perms:    perms,
 		osName:   osName,
 		shName:   shName,
 	}
@@ -201,7 +209,19 @@ func (a *Agent) reasonLoop(ctx context.Context, session *llmbridge.Session, msgs
 				short = short[:60] + "…"
 			}
 			result.ToolCalls = append(result.ToolCalls, tc.Name+"("+short+")")
-			toolResult := dispatchTool(tc.Name, tc.Arguments, a.buf, a.shell)
+
+			var toolResult string
+			if permissions.ReadOnly(tc.Name, tc.Arguments) || a.perms.IsAllowed(tc.Name, tc.Arguments) {
+				toolResult = dispatchTool(tc.Name, tc.Arguments, a.buf, a.shell)
+			} else {
+				allow, _ := permissions.Confirm(tc.Name, tc.Arguments, a.perms)
+				if allow {
+					toolResult = dispatchTool(tc.Name, tc.Arguments, a.buf, a.shell)
+				} else {
+					toolResult = "operation denied by user"
+				}
+			}
+
 			toolMsg := llmbridge.Message{
 				Role:       "tool",
 				ToolCallID: tc.ID,

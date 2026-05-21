@@ -26,6 +26,7 @@ import (
 	"github.com/Vedanshu7/shell-gpt/internal/env"
 	"github.com/Vedanshu7/shell-gpt/internal/executor"
 	"github.com/Vedanshu7/shell-gpt/internal/observer"
+	"github.com/Vedanshu7/shell-gpt/internal/permissions"
 	"github.com/Vedanshu7/shell-gpt/internal/ui"
 )
 
@@ -119,7 +120,14 @@ Flags:
 	}
 	defer shell.Close()
 
-	agent := ai.NewAgent(llmProvider, shell, executor.OSName(), shell.ShellName())
+	// Load permission store (~/.config/shell-gpt/permissions.json).
+	perms, err := permissions.Load()
+	if err != nil {
+		log.Printf("warning: could not load permissions: %v", err)
+		perms, _ = permissions.Load() // fallback to empty store
+	}
+
+	agent := ai.NewAgent(llmProvider, shell, perms, executor.OSName(), shell.ShellName())
 	go agent.Ingest(ctx, events)
 
 	_ = dryRun

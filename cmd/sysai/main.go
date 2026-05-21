@@ -25,6 +25,7 @@ import (
 	"github.com/Vedanshu7/shell-gpt/internal/ai"
 	"github.com/Vedanshu7/shell-gpt/internal/env"
 	"github.com/Vedanshu7/shell-gpt/internal/executor"
+	"github.com/Vedanshu7/shell-gpt/internal/mcp"
 	"github.com/Vedanshu7/shell-gpt/internal/observer"
 	"github.com/Vedanshu7/shell-gpt/internal/permissions"
 	"github.com/Vedanshu7/shell-gpt/internal/ui"
@@ -46,6 +47,12 @@ func main() {
 	monitor   := flag.Bool("monitor", false, "Continuous background anomaly monitoring")
 	interval  := flag.Int("interval", 60, "Monitor check interval in seconds")
 	interactive := flag.Bool("i", false, "Interactive TUI mode")
+	enableMCP := flag.Bool("mcp", false, "Load MCP servers from ~/.config/shell-gpt/mcp.json")
+	verbose   := flag.Bool("v", false, "Log LLM request latency and token usage to stderr")
+
+	// Fallback provider flags
+	fallbackProvider := flag.String("fallback-provider", "", "Fallback LLM provider if primary fails (e.g. anthropic)")
+	fallbackModel    := flag.String("fallback-model", "", "Model for the fallback provider")
 
 	// LLM parameter flags (can also be changed inside TUI)
 	temperature := flag.Float64("temp", 1.0, "LLM temperature (0.0–2.0)")
@@ -89,10 +96,19 @@ Flags:
 	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer cancel()
 
-	// Resolve the LLM provider.
-	llmProvider, err := ai.NewProvider(*provider, *model, *baseURL)
-	if err != nil {
-		log.Fatalf("provider: %v", err)
+	// Resolve the LLM provider (with optional fallback router).
+	var llmProvider llmbridge.Provider
+	var provErr error
+	if *fallbackProvider != "" {
+		llmProvider, provErr = ai.NewProviderWithFallback(*provider, *model, *fallbackProvider, *fallbackModel, *baseURL)
+	} else {
+		llmProvider, provErr = ai.NewProvider(*provider, *model, *baseURL)
+	}
+	if provErr != nil {
+		log.Fatalf("provider: %v", provErr)
+	}
+	if *verbose {
+		llmProvider = ai.WithLogging(llmProvider)
 	}
 
 	// Resolve session (continue existing or start new).
@@ -124,10 +140,22 @@ Flags:
 	perms, err := permissions.Load()
 	if err != nil {
 		log.Printf("warning: could not load permissions: %v", err)
-		perms, _ = permissions.Load() // fallback to empty store
+		perms, _ = permissions.Load()
 	}
 
-	agent := ai.NewAgent(llmProvider, shell, perms, executor.OSName(), shell.ShellName())
+	// Load MCP servers if enabled.
+	var mcpManager *mcp.Manager
+	if *enableMCP {
+		mcpManager, err = mcp.LoadManager()
+		if err != nil {
+			log.Printf("warning: mcp: %v", err)
+		}
+		if mcpManager != nil {
+			defer mcpManager.Close()
+		}
+	}
+
+	agent := ai.NewAgent(llmProvider, shell, perms, mcpManager, executor.OSName(), shell.ShellName())
 	go agent.Ingest(ctx, events)
 
 	_ = dryRun

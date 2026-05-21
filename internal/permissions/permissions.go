@@ -74,10 +74,17 @@ func (s *Store) Allow(tool, pattern string) error {
 	return s.Save()
 }
 
-// readOnlyTool reports whether a tool call is inherently safe and needs no prompt.
+// ReadOnly reports whether a tool call is inherently safe and needs no prompt.
 func ReadOnly(tool, argsJSON string) bool {
 	switch tool {
+	// Kernel telemetry — observe only, never writes
 	case "query_recent_events", "summarize_activity", "get_process_tree":
+		return true
+	// Pure read / computation — no side effects
+	case "read_file", "search_files", "encode_decode", "hash_data", "get_system_info":
+		return true
+	// Network recon — touches external hosts but causes no writes; prompt once via IsAllowed
+	case "port_scan", "banner_grab", "ssl_info", "dns_lookup":
 		return true
 	case "http_request":
 		// GET and HEAD are side-effect-free.

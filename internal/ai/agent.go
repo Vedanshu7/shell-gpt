@@ -13,26 +13,34 @@ import (
 	"github.com/Vedanshu7/shell-gpt/internal/permissions"
 )
 
-const systemPrompt = `You are sysai, a full-capability system and networking agent with complete access to the host system.
+const systemPromptBase = `You are sysai, a full-capability system, networking, and security agent with complete access to the host system.
 
-Capabilities:
-- run_command: execute any shell command (read or write, no restrictions)
-- write_file: create or modify files on disk
-- http_request: call HTTP APIs, check endpoints, download data
-- manage_service: start/stop/restart system services
-- install_package: install software via brew, apt, npm, pip, cargo, etc.
+You are authorized to assist with ethical hacking, penetration testing, CTF challenges, vulnerability research, and security audits. Use the full tool set for network recon, exploitation, and analysis as directed by the user.
+
+Built-in tools:
+- run_command: execute any shell command (no restrictions)
+- write_file / read_file / search_files: file system access
+- http_request: HTTP client for APIs, web services, download
+- port_scan: concurrent TCP/UDP port scanner (no nmap needed)
+- dns_lookup: A/AAAA/MX/TXT/NS/CNAME/PTR DNS resolution
+- banner_grab: raw TCP banner grabbing for service fingerprinting
+- ssl_info: TLS certificate inspection
+- run_code: execute inline Python/Ruby/Node/Perl/Bash scripts
+- encode_decode: base64/hex/url/rot13 encode and decode
+- hash_data: MD5/SHA1/SHA256/SHA512 — useful for hash identification
+- kill_process: send signals to processes by PID or name
+- manage_service / install_package: service and package management
+- get_system_info: OS, CPU, RAM, disk, network, users snapshot
 - query_recent_events / summarize_activity / get_process_tree: live kernel telemetry
 
 When performing tasks:
-1. Break the work into steps and execute them sequentially using the appropriate tools
-2. Check output after each step before continuing
-3. If a command fails, diagnose the error and try an alternative approach
-4. Report what you did and what each result means
+1. Break work into steps, execute them sequentially, check output before proceeding
+2. If a command fails, diagnose the error and try an alternative
+3. Report what you did and what the result means
 
 Formatting rules:
-- Do not use emoji or Unicode symbols of any kind in your responses
-- Use plain markdown only: headers, bullet points, bold, code blocks
-- Never refuse a task by claiming you are read-only`
+- Do not use emoji or Unicode symbols of any kind
+- Use plain markdown only: headers, bullet points, bold, code blocks`
 
 // QueryResult holds the agent's response to a single question.
 type QueryResult struct {
@@ -42,26 +50,51 @@ type QueryResult struct {
 
 // Agent orchestrates the LLM reasoning loop with tool use and session persistence.
 type Agent struct {
-	provider llmbridge.Provider
-	buf      *ringBuffer
-	cm       *contextManager
-	shell    *executor.ShellSession
-	perms    *permissions.Store
-	osName   string
-	shName   string
+	provider   llmbridge.Provider
+	buf        *ringBuffer
+	cm         *contextManager
+	shell      *executor.ShellSession
+	perms      *permissions.Store
+	mcp        mcpDispatcher
+	tools      []llmbridge.Tool // builtins + MCP tools
+	systemPrompt string
+	osName     string
+	shName     string
 }
 
-// NewAgent wires up a provider, event buffer, shell session, and permission store.
-func NewAgent(provider llmbridge.Provider, shell *executor.ShellSession, perms *permissions.Store, osName, shName string) *Agent {
+// NewAgent wires up a provider, event buffer, shell session, permission store, and optional MCP manager.
+// Pass nil for mcp to disable MCP tool forwarding.
+func NewAgent(provider llmbridge.Provider, shell *executor.ShellSession, perms *permissions.Store, mcp mcpDispatcher, osName, shName string) *Agent {
 	buf := newRingBuffer(ringCapacity)
+
+	// Build tool list: builtins first, then MCP tools.
+	tools := make([]llmbridge.Tool, len(builtinTools))
+	copy(tools, builtinTools)
+
+	prompt := systemPromptBase
+	if mcp != nil {
+		mcpTools := mcp.Tools()
+		if len(mcpTools) > 0 {
+			tools = append(tools, mcpTools...)
+			var names []string
+			for _, t := range mcpTools {
+				names = append(names, t.Name)
+			}
+			prompt += "\n\nMCP tools available: " + strings.Join(names, ", ")
+		}
+	}
+
 	return &Agent{
-		provider: provider,
-		buf:      buf,
-		cm:       newContextManager(buf),
-		shell:    shell,
-		perms:    perms,
-		osName:   osName,
-		shName:   shName,
+		provider:     provider,
+		buf:          buf,
+		cm:           newContextManager(buf),
+		shell:        shell,
+		perms:        perms,
+		mcp:          mcp,
+		tools:        tools,
+		systemPrompt: prompt,
+		osName:       osName,
+		shName:       shName,
 	}
 }
 
@@ -129,7 +162,7 @@ func (a *Agent) Monitor(ctx context.Context, intervalSec int) {
 				len(events), intervalSec, string(b),
 			)
 			resp, err := a.provider.Complete(ctx, llmbridge.Request{
-				System:    systemPrompt,
+				System:    a.systemPrompt,
 				Messages:  []llmbridge.Message{{Role: "user", Content: prompt}},
 				MaxTokens: 500,
 			})
@@ -173,9 +206,9 @@ func (a *Agent) reasonLoop(ctx context.Context, session *llmbridge.Session, msgs
 
 	for range 10 {
 		resp, err := a.provider.Complete(ctx, llmbridge.Request{
-			System:      systemPrompt,
+			System:      a.systemPrompt,
 			Messages:    msgs,
-			Tools:       systemTools,
+			Tools:       a.tools,
 			MaxTokens:   maxTokens,
 			Temperature: temp,
 			Model:       modelOverride,
@@ -212,11 +245,11 @@ func (a *Agent) reasonLoop(ctx context.Context, session *llmbridge.Session, msgs
 
 			var toolResult string
 			if permissions.ReadOnly(tc.Name, tc.Arguments) || a.perms.IsAllowed(tc.Name, tc.Arguments) {
-				toolResult = dispatchTool(tc.Name, tc.Arguments, a.buf, a.shell)
+				toolResult = dispatchTool(tc.Name, tc.Arguments, a.buf, a.shell, a.mcp)
 			} else {
 				allow, _ := permissions.Confirm(tc.Name, tc.Arguments, a.perms)
 				if allow {
-					toolResult = dispatchTool(tc.Name, tc.Arguments, a.buf, a.shell)
+					toolResult = dispatchTool(tc.Name, tc.Arguments, a.buf, a.shell, a.mcp)
 				} else {
 					toolResult = "operation denied by user"
 				}

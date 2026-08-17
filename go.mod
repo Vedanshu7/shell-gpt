@@ -3,8 +3,8 @@ module github.com/Vedanshu7/shell-gpt
 go 1.25.0
 
 require (
-	github.com/cilium/ebpf v0.17.3
-	golang.org/x/sys v0.42.0
+	github.com/cilium/ebpf v0.22.0
+	golang.org/x/sys v0.43.0
 )
 
 require (
@@ -45,9 +45,9 @@ require (
 	github.com/xo/terminfo v0.0.0-20220910002029-abceb7e1c41e // indirect
 	github.com/yuin/goldmark v1.7.13 // indirect
 	github.com/yuin/goldmark-emoji v1.0.6 // indirect
-	golang.org/x/net v0.38.0 // indirect
-	golang.org/x/term v0.36.0 // indirect
-	golang.org/x/text v0.30.0 // indirect
+	golang.org/x/net v0.48.0 // indirect
+	golang.org/x/term v0.38.0 // indirect
+	golang.org/x/text v0.32.0 // indirect
 )
 
 replace github.com/Vedanshu7/llmbridge => ../llmbridge
